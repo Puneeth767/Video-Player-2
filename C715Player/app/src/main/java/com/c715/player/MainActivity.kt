@@ -8,6 +8,8 @@ import android.content.Context
 import android.content.ContentUris
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.provider.MediaStore
@@ -22,6 +24,7 @@ import androidx.media3.exoplayer.audio.AudioCapabilities
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.ui.DefaultTimeBar
 import androidx.media3.ui.PlayerView
 
 class MainActivity : Activity() {
@@ -29,7 +32,9 @@ class MainActivity : Activity() {
     private lateinit var selector: DefaultTrackSelector
     private lateinit var view: PlayerView
     private var tunneling = true
-    private var forceDts = true
+    private var dtsMode = 0   // 0 = IEC 61937, 1 = direct DTS, 2 = decode
+    private var dtsPlaying = false
+    private val dtsLabels = listOf("IEC 61937", "direct", "decode")
     private var menu: AlertDialog? = null
 
     override fun onCreate(state: Bundle?) {
@@ -52,34 +57,60 @@ class MainActivity : Activity() {
             override fun buildAudioSink(
                 context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean
             ): AudioSink {
-                if (!forceDts) return DefaultAudioSink.Builder(context).build()
                 val detected = AudioCapabilities.getCapabilities(context)
-                val encodings = (names.values.filter { detected.supportsEncoding(it) } +
-                    C.ENCODING_PCM_16BIT + C.ENCODING_DTS).distinct().toIntArray()
+                val dts = setOf(C.ENCODING_DTS, C.ENCODING_DTS_HD)
+                var list = names.values.filter { detected.supportsEncoding(it) }
+                // Mode 1 sends DTS directly; mode 2 hides DTS so FFmpeg decodes it
+                list = if (dtsMode == 1) list + C.ENCODING_DTS else list.filterNot { it in dts }
+                val encodings = (list + C.ENCODING_PCM_16BIT).distinct().toIntArray()
                 // No context here, so Media3 uses this list instead of re-detecting
                 @Suppress("DEPRECATION")
-                return DefaultAudioSink.Builder()
+                val builder = DefaultAudioSink.Builder()
                     .setAudioCapabilities(AudioCapabilities(encodings, maxOf(8, detected.maxChannelCount)))
-                    .build()
+                return if (dtsMode == 0) DtsIecSink.create(builder) else builder.build()
             }
         }.setEnableDecoderFallback(true)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
         player = ExoPlayer.Builder(this, renderers)
-            .setTrackSelector(selector).build()
+            .setTrackSelector(selector)
+            .setSeekBackIncrementMs(10_000)
+            .setSeekForwardIncrementMs(10_000)
+            .build()
         player.setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
         view = PlayerView(this)   // SurfaceView: required for tunneling and HDR
         view.player = player
         view.setShowSubtitleButton(true)
+        // Black letterbox bars instead of the TV theme's grey
+        window.setBackgroundDrawable(ColorDrawable(Color.BLACK))
+        view.setBackgroundColor(Color.BLACK)
+        view.setShutterBackgroundColor(Color.BLACK)
+        // D-pad left/right on the seek bar also steps 10 s
+        view.findViewById<DefaultTimeBar>(androidx.media3.ui.R.id.exo_progress)?.setKeyTimeIncrement(10_000)
         setContentView(view)
 
         player.addListener(object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
                 toast("Error: ${error.errorCodeName}")
-                if (tunneling) {          // retry once without tunneling
+                if (dtsMode < 2 && (error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED ||
+                        error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED)) {
+                    // The TV refused this DTS method: rebuild and try the next one
+                    val item = player.currentMediaItem ?: return
+                    val position = player.currentPosition
+                    view.post {
+                        dtsMode++
+                        player.release(); createPlayer()
+                        player.setMediaItem(item, position); player.prepare(); player.play()
+                    }
+                } else if (tunneling) {          // retry once without tunneling
                     tunneling = false; applyTunneling(); player.prepare()
                 }
             }
             override fun onTracksChanged(tracks: Tracks) {
+                // IEC output can't run tunneled
+                val dts = tracks.groups.any { g -> g.type == C.TRACK_TYPE_AUDIO &&
+                    (0 until g.length).any { g.isTrackSelected(it) && DtsIecSink.isDts(g.getTrackFormat(it).sampleMimeType) } }
+                if (dts && dtsMode == 0 && !dtsPlaying) { dtsPlaying = true; applyTunneling() }
                 if (tracks.containsType(C.TRACK_TYPE_AUDIO) && !tracks.isTypeSupported(C.TRACK_TYPE_AUDIO))
                     toast("This audio format can't be played or passed through")
             }
@@ -90,13 +121,13 @@ class MainActivity : Activity() {
             ) {
                 val out = names.entries.firstOrNull { it.value == config.encoding }
                     ?.let { "${it.key} passthrough" } ?: "PCM"
-                toast("Audio: $out | Tunneled: ${if (config.tunneling) "yes" else "no"}")
+                toast("Audio: $out | DTS mode: ${dtsLabels[dtsMode]} | Tunneled: ${if (config.tunneling) "yes" else "no"}")
             }
         })
     }
 
     private fun applyTunneling() {
-        selector.parameters = selector.buildUponParameters().setTunnelingEnabled(tunneling).build()
+        selector.parameters = selector.buildUponParameters().setTunnelingEnabled(tunneling && !(dtsPlaying && dtsMode == 0)).build()
     }
 
     private fun open(i: Intent?) {
@@ -105,6 +136,7 @@ class MainActivity : Activity() {
     }
 
     private fun play(uri: Uri) {
+        dtsPlaying = false; applyTunneling()
         player.setMediaItem(MediaItem.fromUri(uri))
         player.prepare()
         player.play()
@@ -122,12 +154,12 @@ class MainActivity : Activity() {
         }
         val caps = AudioCapabilities.getCapabilities(this)
         val report = names.entries.joinToString("  ") { "${it.key}:${if (caps.supportsEncoding(it.value)) "yes" else "no"}" }
-        val items = listOf("Tunneling: ${if (tunneling) "ON" else "OFF"}") .plus("Force DTS: ${if (forceDts) "ON" else "OFF"}") + videos.map { it.first }
+        val items = listOf("Tunneling: ${if (tunneling) "ON" else "OFF"}") .plus("DTS: ${dtsLabels[dtsMode]}") + videos.map { it.first }
         menu?.dismiss()
         menu = AlertDialog.Builder(this).setTitle("Passthrough  $report")
             .setItems(items.toTypedArray()) { _, n ->
                 if (n == 0) { tunneling = !tunneling; applyTunneling(); showMenu() }
-                else if (n == 1) { forceDts = !forceDts; player.release(); createPlayer(); showMenu() }
+                else if (n == 1) { dtsMode = (dtsMode + 1) % 3; dtsPlaying = false; player.release(); createPlayer(); showMenu() }
                 else play(videos[n - 2].second)
             }.show()
     }
